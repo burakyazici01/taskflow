@@ -20,7 +20,7 @@ create index if not exists cards_column_position_idx on public.cards (column_id,
 -- Default board columns (only inserted when the table is empty).
 insert into public.columns (title, position)
 select t.title, t.position
-from (values ('Yapılacak', 0), ('Devam Ediyor', 1), ('Tamamlandı', 2)) as t(title, position)
+from (values ('To do', 0), ('In progress', 1), ('Done', 2)) as t(title, position)
 where not exists (select 1 from public.columns);
 
 -- Row Level Security. The app has no login, so the public (anon) key is allowed

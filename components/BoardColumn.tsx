@@ -75,7 +75,7 @@ export function BoardColumn({
 
       <input
         type="text"
-        placeholder="+ Kart ekle..."
+        placeholder="+ Add a card..."
         value={newTitle}
         onChange={(e) => onNewTitleChange(e.target.value)}
         onKeyDown={(e) => e.key === 'Enter' && onAdd()}

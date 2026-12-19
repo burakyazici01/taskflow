@@ -2,6 +2,9 @@
 
 A drag-and-drop Kanban board. Create cards, edit them, and move them between columns; everything is stored in a [Supabase](https://supabase.com) (Postgres) database.
 
+![TaskFlow light mode](docs/screenshot-light.png)
+![TaskFlow dark mode](docs/screenshot-dark.png)
+
 **Built with:** [Next.js 16](https://nextjs.org) (App Router) · React 19 · TypeScript · Tailwind CSS 4 · [dnd-kit](https://dndkit.com) · Supabase
 
 ## Features
