@@ -1,5 +1,5 @@
 'use client';
-import React, { useEffect, useState, useCallback, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DndContext,
   closestCorners,
@@ -12,31 +12,11 @@ import {
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
-import {
-  arrayMove,
-  SortableContext,
-  verticalListSortingStrategy,
-} from '@dnd-kit/sortable';
+import { arrayMove } from '@dnd-kit/sortable';
 import { supabase } from '@/lib/supabase';
-import { TaskCard } from '@/components/TaskCard';
+import { BoardColumn, Card, Column } from '@/components/BoardColumn';
 
-// ─── Tipler ──────────────────────────────────────────────────────────────────
-
-interface Column {
-  id: string;
-  title: string;
-  position: number;
-}
-
-interface Card {
-  id: string;
-  title: string;
-  description: string | null;
-  column_id: string;
-  position: number;
-}
-
-// ─── Yardımcı ─────────────────────────────────────────────────────────────────
+// ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function getColumnCards(cards: Card[], columnId: string): Card[] {
   return cards
@@ -44,42 +24,78 @@ function getColumnCards(cards: Card[], columnId: string): Card[] {
     .sort((a, b) => a.position - b.position);
 }
 
-// ─── Ana Bileşen ──────────────────────────────────────────────────────────────
+/** Re-number the cards of one column as 0..n-1, keeping their current order. */
+function renumber(cards: Card[], columnId: string): Card[] {
+  const ordered = getColumnCards(cards, columnId).map((c, i) => ({ ...c, position: i }));
+  return [...cards.filter((c) => c.column_id !== columnId), ...ordered];
+}
+
+async function loadBoard() {
+  const [colRes, cardRes] = await Promise.all([
+    supabase.from('columns').select('*').order('position'),
+    supabase.from('cards').select('*').order('position'),
+  ]);
+  return {
+    columns: (colRes.data ?? []) as Column[],
+    cards: (cardRes.data ?? []) as Card[],
+    error: (colRes.error ?? cardRes.error)?.message ?? null,
+  };
+}
+
+// ─── Page ────────────────────────────────────────────────────────────────────
 
 export default function Home() {
   const [columns, setColumns] = useState<Column[]>([]);
   const [cards, setCards] = useState<Card[]>([]);
-  const [isClient, setIsClient] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState(false);
   const [newCardTitles, setNewCardTitles] = useState<Record<string, string>>({});
   const [activeCard, setActiveCard] = useState<Card | null>(null);
 
-  // KEY FIX: useRef ile her zaman güncel cards'a erişiyoruz.
-  // DnD event handler'ları closure içinde eski state'i yakalar —
-  // ref bu sorunu tamamen çözer.
+  // DnD handlers run inside closures that capture stale state. The ref always
+  // holds the latest cards; applyCards() updates the ref and the state together.
   const cardsRef = useRef<Card[]>([]);
-  useEffect(() => {
-    cardsRef.current = cards;
-  }, [cards]);
+  const dragSnapshot = useRef<Card[]>([]);
+
+  const applyCards = useCallback((next: Card[]) => {
+    cardsRef.current = next;
+    setCards(next);
+  }, []);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 250, tolerance: 5 } })
   );
 
+  const applyBoard = useCallback(
+    (board: Awaited<ReturnType<typeof loadBoard>>) => {
+      if (board.error) {
+        setError(board.error);
+      } else {
+        setError(null);
+        setColumns(board.columns);
+        applyCards(board.cards);
+      }
+      setLoading(false);
+    },
+    [applyCards]
+  );
+
+  // Re-read everything from the database (used to recover from failed writes).
+  const fetchData = useCallback(async () => applyBoard(await loadBoard()), [applyBoard]);
+
   useEffect(() => {
-    setIsClient(true);
-    fetchData();
-  }, []);
+    let cancelled = false;
+    loadBoard().then((board) => {
+      if (!cancelled) applyBoard(board);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [applyBoard]);
 
-  async function fetchData() {
-    const { data: cols } = await supabase.from('columns').select('*').order('position');
-    const { data: crds } = await supabase.from('cards').select('*').order('position');
-    setColumns(cols ?? []);
-    setCards(crds ?? []);
-  }
-
-  // ─── Kart Ekleme ────────────────────────────────────────────────────────────
+  // ─── Add card ──────────────────────────────────────────────────────────────
 
   const addNewCard = async (columnId: string) => {
     const title = newCardTitles[columnId]?.trim();
@@ -88,207 +104,203 @@ export default function Home() {
     const colCards = getColumnCards(cardsRef.current, columnId);
     const position = colCards.length > 0 ? colCards[colCards.length - 1].position + 1 : 0;
 
-    const { data, error } = await supabase
+    const { data, error: insertError } = await supabase
       .from('cards')
       .insert([{ title, column_id: columnId, position, description: null }])
       .select()
       .single();
 
-    if (!error && data) {
-      setCards((prev) => [...prev, data as Card]);
-      setNewCardTitles((prev) => ({ ...prev, [columnId]: '' }));
+    if (insertError || !data) {
+      setError(insertError?.message ?? 'Could not add the card.');
+      return;
     }
+    applyCards([...cardsRef.current, data as Card]);
+    setNewCardTitles((prev) => ({ ...prev, [columnId]: '' }));
   };
 
-  // ─── Kart Güncelleme ────────────────────────────────────────────────────────
+  // ─── Update card ───────────────────────────────────────────────────────────
 
-  const updateCard = useCallback(async (id: string, title: string, description: string) => {
-    const { error } = await supabase.from('cards').update({ title, description }).eq('id', id);
-    if (!error) {
-      setCards((prev) => prev.map((c) => (c.id === id ? { ...c, title, description } : c)));
-    }
-  }, []);
+  const updateCard = useCallback(
+    async (id: string, title: string, description: string) => {
+      const { error: updateError } = await supabase
+        .from('cards')
+        .update({ title, description })
+        .eq('id', id);
+      if (updateError) {
+        setError(updateError.message);
+        return;
+      }
+      applyCards(cardsRef.current.map((c) => (c.id === id ? { ...c, title, description } : c)));
+    },
+    [applyCards]
+  );
 
-  // ─── Kart Silme ─────────────────────────────────────────────────────────────
+  // ─── Delete card ───────────────────────────────────────────────────────────
 
-  const deleteCard = useCallback(async (id: string) => {
-    const { error } = await supabase.from('cards').delete().eq('id', id);
-    if (!error) setCards((prev) => prev.filter((c) => c.id !== id));
-  }, []);
+  const deleteCard = useCallback(
+    async (id: string) => {
+      const { error: deleteError } = await supabase.from('cards').delete().eq('id', id);
+      if (deleteError) {
+        setError(deleteError.message);
+        return;
+      }
+      applyCards(cardsRef.current.filter((c) => c.id !== id));
+    },
+    [applyCards]
+  );
 
-  // ─── DnD: Başlangıç ─────────────────────────────────────────────────────────
+  // ─── Drag and drop ─────────────────────────────────────────────────────────
+
+  /** Resolve which column a drop target belongs to (a card or a column itself). */
+  function targetColumnId(overId: string, current: Card[]): string {
+    return current.find((c) => c.id === overId)?.column_id ?? overId;
+  }
 
   function handleDragStart(event: DragStartEvent) {
-    const card = cardsRef.current.find((c) => c.id === event.active.id);
-    setActiveCard(card ?? null);
+    dragSnapshot.current = cardsRef.current;
+    setActiveCard(cardsRef.current.find((c) => c.id === event.active.id) ?? null);
   }
 
-  // ─── DnD: Üzerine Gelme ──────────────────────────────────────────────────────
-  //
-  // Sadece farklı sütuna geçişte column_id'yi günceller.
-  // Aynı sütun içi sıralama dragEnd'e bırakılıyor — iki yerde aynı mantık
-  // olunca state tutarsızlığı kaçınılmaz olur.
-
+  // While dragging, only move the card to the hovered column. Ordering inside
+  // a column is decided once, on drop.
   function handleDragOver(event: DragOverEvent) {
     const { active, over } = event;
-    if (!over || active.id === over.id) return;
+    if (!over) return;
 
-    const activeId = active.id as string;
-    const overId = over.id as string;
+    const current = cardsRef.current;
+    const dragged = current.find((c) => c.id === active.id);
+    if (!dragged) return;
 
-    const currentCards = cardsRef.current;
-    const activeCardItem = currentCards.find((c) => c.id === activeId);
-    if (!activeCardItem) return;
+    const overColumn = targetColumnId(over.id as string, current);
+    if (dragged.column_id === overColumn) return;
 
-    const overCard = currentCards.find((c) => c.id === overId);
-    const overColumnId = overCard?.column_id ?? overId; // overId sütun ID'si olabilir
-
-    // Aynı sütundaysa dokunma — dragEnd halleder
-    if (activeCardItem.column_id === overColumnId) return;
-
-    // Farklı sütun: sadece column_id'yi güncelle
-    setCards((prev) =>
-      prev.map((c) => (c.id === activeId ? { ...c, column_id: overColumnId } : c))
-    );
+    applyCards(current.map((c) => (c.id === dragged.id ? { ...c, column_id: overColumn } : c)));
   }
-
-  // ─── DnD: Bırakma ────────────────────────────────────────────────────────────
-  //
-  // cardsRef.current kullanıyoruz çünkü:
-  // 1. handleDragOver zaten column_id'yi güncelledi (state async)
-  // 2. ref her zaman güncel değeri tutar, closure tutmaz
 
   async function handleDragEnd(event: DragEndEvent) {
     const { active, over } = event;
     setActiveCard(null);
-    if (!over || active.id === over.id) return;
+
+    const before = dragSnapshot.current;
+    if (!over) {
+      // Dropped outside the board: undo any column change made while dragging.
+      applyCards(before);
+      return;
+    }
 
     const activeId = active.id as string;
     const overId = over.id as string;
+    const current = cardsRef.current;
+    const dragged = current.find((c) => c.id === activeId);
+    if (!dragged) return;
 
-    const currentCards = cardsRef.current;
-    const activeCardItem = currentCards.find((c) => c.id === activeId);
-    if (!activeCardItem) return;
+    const destination = targetColumnId(overId, current);
+    const destCards = getColumnCards(current, destination);
+    const oldIndex = destCards.findIndex((c) => c.id === activeId);
+    const overIndex = destCards.findIndex((c) => c.id === overId);
+    const newIndex = overIndex !== -1 ? overIndex : destCards.length - 1;
 
-    // Over hedefinin hangi sütuna ait olduğunu bul
-    const overCard = currentCards.find((c) => c.id === overId);
-    const overColumnId = overCard?.column_id ?? overId;
+    // Note: activeId === overId is normal after a cross-column move
+    // (the card is hovering over itself), so it must NOT return early.
+    let next = current;
+    if (oldIndex !== -1 && newIndex !== -1 && oldIndex !== newIndex) {
+      const reordered = arrayMove(destCards, oldIndex, newIndex);
+      next = [...current.filter((c) => c.column_id !== destination), ...reordered];
+    }
 
-    // O sütundaki kartları sıralı al (dragOver column_id'yi çoktan güncelledi)
-    const columnCards = getColumnCards(currentCards, overColumnId);
+    // Clean integer positions for the destination and the column it came from.
+    const origin = before.find((c) => c.id === activeId)?.column_id ?? destination;
+    next = renumber(next, destination);
+    if (origin !== destination) next = renumber(next, origin);
+    applyCards(next);
 
-    const oldIndex = columnCards.findIndex((c) => c.id === activeId);
-    const newIndex = overCard
-      ? columnCards.findIndex((c) => c.id === overId)
-      : columnCards.length - 1;
-
-    const reordered =
-      oldIndex !== -1 && newIndex !== -1 && oldIndex !== newIndex
-        ? arrayMove(columnCards, oldIndex, newIndex)
-        : columnCards;
-
-    // Position'ları temiz integer'larla yeniden ata
-    const withNewPositions = reordered.map((c, i) => ({ ...c, position: i }));
-
-    // State güncelle
-    setCards((prev) => {
-      const otherCards = prev.filter((c) => c.column_id !== overColumnId);
-      return [...otherCards, ...withNewPositions];
+    // Persist only the cards whose column or position actually changed.
+    const changed = next.filter((c) => {
+      const old = before.find((b) => b.id === c.id);
+      return !old || old.column_id !== c.column_id || old.position !== c.position;
     });
-
-    // DB'ye yaz
-    await Promise.all(
-      withNewPositions.map((c) =>
-        supabase
-          .from('cards')
-          .update({ column_id: c.column_id, position: c.position })
-          .eq('id', c.id)
+    const results = await Promise.all(
+      changed.map((c) =>
+        supabase.from('cards').update({ column_id: c.column_id, position: c.position }).eq('id', c.id)
       )
     );
+    const failed = results.find((r) => r.error);
+    if (failed?.error) {
+      setError(failed.error.message);
+      void fetchData(); // resync with the database
+    }
   }
 
-  if (!isClient) return null;
+  function handleDragCancel() {
+    setActiveCard(null);
+    applyCards(dragSnapshot.current);
+  }
+
+  // ─── Render ────────────────────────────────────────────────────────────────
 
   return (
     <div className={darkMode ? 'dark' : ''}>
       <main className="min-h-screen p-4 md:p-10 transition-colors bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white">
-
         <div className="max-w-6xl mx-auto flex justify-between items-center mb-10">
           <h1 className="text-3xl font-black text-blue-600">TaskFlow</h1>
           <button
             onClick={() => setDarkMode(!darkMode)}
             className="p-3 rounded-xl bg-white dark:bg-slate-800 shadow-md"
+            aria-label="Toggle dark mode"
           >
             {darkMode ? '☀️' : '🌙'}
           </button>
         </div>
 
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCorners}
-          onDragStart={handleDragStart}
-          onDragOver={handleDragOver}
-          onDragEnd={handleDragEnd}
-        >
-          <div className="flex gap-6 justify-center overflow-x-auto pb-4">
-            {columns.map((col) => {
-              const colCards = getColumnCards(cards, col.id);
-              return (
-                <div
-                  key={col.id}
-                  id={col.id}
-                  className="bg-slate-200/50 dark:bg-slate-900/50 p-5 rounded-3xl w-72 shrink-0 border border-slate-200 dark:border-slate-800"
-                >
-                  <div className="flex items-center justify-between mb-6">
-                    <h2 className="font-bold text-slate-500 uppercase text-[10px] tracking-widest">
-                      {col.title}
-                    </h2>
-                    <span className="text-xs font-semibold text-slate-400 bg-slate-200 dark:bg-slate-800 px-2 py-0.5 rounded-full">
-                      {colCards.length}
-                    </span>
-                  </div>
-
-                  <SortableContext
-                    items={colCards.map((c) => c.id)}
-                    strategy={verticalListSortingStrategy}
-                  >
-                   <div className="flex flex-col gap-3 min-h-[200px]">
-                    {colCards.map((card: any) => (
-                      <TaskCard
-                        key={card.id}
-                        id={card.id}
-                        content={card.title}
-                        description={card.description ?? ''}
-                        onUpdate={updateCard}
-                        onDelete={deleteCard}
-                      />
-                    ))}
-                  </div>
-                  </SortableContext>
-
-                  <input
-                    type="text"
-                    placeholder="+ Kart ekle..."
-                    value={newCardTitles[col.id] ?? ''}
-                    onChange={(e) =>
-                      setNewCardTitles((prev) => ({ ...prev, [col.id]: e.target.value }))
-                    }
-                    onKeyDown={(e) => e.key === 'Enter' && addNewCard(col.id)}
-                    className="w-full mt-6 p-3 rounded-xl dark:bg-slate-800 outline-none border border-transparent focus:border-blue-500 text-sm"
-                  />
-                </div>
-              );
-            })}
+        {error && (
+          <div
+            role="alert"
+            className="max-w-6xl mx-auto mb-6 flex items-start justify-between gap-4 rounded-xl border border-red-300 bg-red-50 dark:bg-red-950/40 dark:border-red-800 px-4 py-3 text-sm text-red-700 dark:text-red-300"
+          >
+            <span>{error}</span>
+            <button onClick={() => setError(null)} className="font-semibold">
+              ✕
+            </button>
           </div>
+        )}
 
-          <DragOverlay>
-            {activeCard ? (
-              <div className="p-4 rounded-xl shadow-2xl border bg-white dark:bg-slate-700 border-blue-500 ring-2 ring-blue-500/30 font-medium text-sm rotate-1 scale-105 cursor-grabbing">
-                {activeCard.title}
-              </div>
-            ) : null}
-          </DragOverlay>
-        </DndContext>
+        {loading ? (
+          <p className="text-center text-slate-400">Loading…</p>
+        ) : (
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCorners}
+            onDragStart={handleDragStart}
+            onDragOver={handleDragOver}
+            onDragEnd={handleDragEnd}
+            onDragCancel={handleDragCancel}
+          >
+            <div className="flex gap-6 justify-center overflow-x-auto pb-4">
+              {columns.map((col) => (
+                <BoardColumn
+                  key={col.id}
+                  column={col}
+                  cards={getColumnCards(cards, col.id)}
+                  newTitle={newCardTitles[col.id] ?? ''}
+                  onNewTitleChange={(value) =>
+                    setNewCardTitles((prev) => ({ ...prev, [col.id]: value }))
+                  }
+                  onAdd={() => addNewCard(col.id)}
+                  onUpdate={updateCard}
+                  onDelete={deleteCard}
+                />
+              ))}
+            </div>
+
+            <DragOverlay>
+              {activeCard ? (
+                <div className="p-4 rounded-xl shadow-2xl border bg-white dark:bg-slate-700 border-blue-500 ring-2 ring-blue-500/30 font-medium text-sm rotate-1 scale-105 cursor-grabbing">
+                  {activeCard.title}
+                </div>
+              ) : null}
+            </DragOverlay>
+          </DndContext>
+        )}
       </main>
     </div>
   );
